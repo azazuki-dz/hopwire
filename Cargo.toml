@@ -1,6 +1,6 @@
 [package]
 name = "hopwire"
-version = "1.0.0"
+version = "1.0.0-beta.1"
 edition = "2024"
 description = "A tiny Roblox auto-jump companion for Windows: jumps only while Roblox is focused, pauses itself while you type in chat."
 license = "MIT"
