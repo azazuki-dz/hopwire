@@ -28,7 +28,7 @@ pub struct App {
     interval_text: String,
     fps_text: String,
     autostart: bool,
-    saved: (u64, u64, bool),
+    saved: (u64, u64, bool, bool),
     last_height: f32,
 }
 
@@ -36,7 +36,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
         theme::install(&cc.egui_ctx);
         settings::load(&shared);
-        let saved = (shared.interval_ms(), shared.fps(), shared.enabled());
+        let saved = (
+            shared.interval_ms(),
+            shared.fps(),
+            shared.key_hold(),
+            shared.enabled(),
+        );
         Self {
             tray: Tray::new(shared.enabled()),
             interval_text: shared.interval_ms().to_string(),
@@ -55,6 +60,7 @@ impl App {
         let current = (
             self.shared.interval_ms(),
             self.shared.fps(),
+            self.shared.key_hold(),
             self.shared.enabled(),
         );
         if current != self.saved {
@@ -259,6 +265,33 @@ impl App {
             ui.label(RichText::new("50 ms").font(theme::mono(9.0)).color(DIM));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new("2 s").font(theme::mono(9.0)).color(DIM));
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("KEY STYLE")
+                    .font(theme::mono(9.5))
+                    .color(DIM),
+            )
+            .on_hover_text(
+                "Tap: shortest press. Hold: keeps the key down longer, better for low FPS.",
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if chip(ui, "HOLD", shared.key_hold()).clicked() {
+                    shared.set_key_hold(true);
+                }
+                if chip(ui, "TAP", !shared.key_hold()).clicked() {
+                    shared.set_key_hold(false);
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("{} ms key", shared.hold_ms()))
+                        .font(theme::mono(9.0))
+                        .color(DIM),
+                );
             });
         });
     }

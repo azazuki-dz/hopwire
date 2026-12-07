@@ -8,6 +8,7 @@ pub const MAX_INTERVAL_MS: u64 = 2000;
 pub struct Shared {
     enabled: AtomicBool,
     paused: AtomicBool,
+    key_hold: AtomicBool,
     interval_ms: AtomicU64,
     fps: AtomicU64,
     jump_count: AtomicU64,
@@ -20,6 +21,7 @@ impl Shared {
         Self {
             enabled: AtomicBool::new(true),
             paused: AtomicBool::new(false),
+            key_hold: AtomicBool::new(true),
             interval_ms: AtomicU64::new(500),
             fps: AtomicU64::new(60),
             jump_count: AtomicU64::new(0),
@@ -57,10 +59,26 @@ impl Shared {
             .store(value.clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS), Ordering::Relaxed);
     }
 
-    /// How long the jump key is held down: two frames at the configured FPS
-    /// so the game always sees the press, but never under 35 ms.
+    pub fn key_hold(&self) -> bool {
+        self.key_hold.load(Ordering::Relaxed)
+    }
+
+    pub fn set_key_hold(&self, value: bool) {
+        self.key_hold.store(value, Ordering::Relaxed);
+    }
+
+    /// How long the jump key is held down.
+    ///
+    /// `Hold` keeps it down for two frames at the configured FPS (never under
+    /// 35 ms) so slow games always see the press. `Tap` releases after one
+    /// frame for the snappiest possible input.
     pub fn hold_ms(&self) -> u64 {
-        (2000 / self.fps().max(10)).clamp(35, 200)
+        let fps = self.fps().max(10);
+        if self.key_hold() {
+            (2000 / fps).clamp(35, 200)
+        } else {
+            (1000 / fps).clamp(20, 60)
+        }
     }
 
     /// The real time between jumps. Very low intervals are widened so the

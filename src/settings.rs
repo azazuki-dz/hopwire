@@ -23,6 +23,9 @@ pub fn load(shared: &Shared) {
     if let Some(value) = boolean(&text, "enabled") {
         shared.set_enabled(value);
     }
+    if let Some(value) = boolean(&text, "key_hold") {
+        shared.set_key_hold(value);
+    }
 }
 
 pub fn save(shared: &Shared) {
@@ -32,9 +35,10 @@ pub fn save(shared: &Shared) {
     }
 
     let text = format!(
-        "{{\n  \"interval_ms\": {},\n  \"fps\": {},\n  \"enabled\": {}\n}}\n",
+        "{{\n  \"interval_ms\": {},\n  \"fps\": {},\n  \"key_hold\": {},\n  \"enabled\": {}\n}}\n",
         shared.interval_ms(),
         shared.fps(),
+        shared.key_hold(),
         shared.enabled()
     );
     let _ = std::fs::write(path, text);
