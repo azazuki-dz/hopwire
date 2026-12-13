@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 use crate::input::{self, ForegroundCache};
-use crate::state::{KeyStyle, Shared, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
+use crate::state::{KeyStyle, Shared, TriggerMode, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
 use crate::theme::{
     self, AMBER, BG, BLUE, BORDER, HOVER, INSET, LED_OFF, MUTED, TEXT, TEXT2, WAITING, WARN,
 };
@@ -22,7 +22,7 @@ const RAIL_SLOTS: usize = 20;
 const RAIL_WINDOW_MS: u64 = 600;
 const FACE_HEIGHT: f32 = 92.0;
 
-type Snapshot = (u64, u64, u64, u16, u16, bool, bool, bool);
+type Snapshot = (u64, u64, u64, u64, u16, u16, bool, bool, bool);
 
 pub struct App {
     shared: Arc<Shared>,
@@ -226,33 +226,40 @@ impl App {
         ui.add_space(7.0);
 
         ui.horizontal(|ui| {
-            row_label(ui, "Style").on_hover_text(shared.key_style().hint());
+            row_label(ui, "Mode").on_hover_text(
+                "AUTO: jumps on a timer · BHOP: spams while you hold the jump key",
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let options = [
-                    KeyStyle::Tap.label(),
-                    KeyStyle::Pulse.label(),
-                    KeyStyle::Latch.label(),
-                ];
-                if let Some(index) =
-                    segmented(ui, &options, style_index(shared.key_style()))
-                {
-                    shared.set_key_style(match index {
-                        0 => KeyStyle::Tap,
-                        2 => KeyStyle::Latch,
-                        _ => KeyStyle::Pulse,
+                let options = [TriggerMode::Auto.label(), TriggerMode::Bhop.label()];
+                if let Some(index) = segmented(ui, &options, trigger_index(shared.trigger())) {
+                    shared.set_trigger(match index {
+                        1 => TriggerMode::Bhop,
+                        _ => TriggerMode::Auto,
                     });
                 }
             });
         });
         ui.add_space(7.0);
 
-        ui.horizontal(|ui| {
-            row_label(ui, "Toggle key");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let capturing = shared.capture() == 1;
-                if capture_field(ui, &input::key_label_vk(shared.hotkey()), capturing).clicked() {
-                    shared.set_capture(if capturing { 0 } else { 1 });
-                }
+        ui.add_enabled_ui(shared.trigger() == TriggerMode::Auto, |ui| {
+            ui.horizontal(|ui| {
+                row_label(ui, "Style").on_hover_text(shared.key_style().hint());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let options = [
+                        KeyStyle::Tap.label(),
+                        KeyStyle::Pulse.label(),
+                        KeyStyle::Latch.label(),
+                    ];
+                    if let Some(index) =
+                        segmented(ui, &options, style_index(shared.key_style()))
+                    {
+                        shared.set_key_style(match index {
+                            0 => KeyStyle::Tap,
+                            2 => KeyStyle::Latch,
+                            _ => KeyStyle::Pulse,
+                        });
+                    }
+                });
             });
         });
     }
@@ -269,6 +276,17 @@ impl App {
                     .clicked()
                 {
                     shared.set_capture(if capturing { 0 } else { 2 });
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Toggle key");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let capturing = shared.capture() == 1;
+                if capture_field(ui, &input::key_label_vk(shared.hotkey()), capturing).clicked() {
+                    shared.set_capture(if capturing { 0 } else { 1 });
                 }
             });
         });
@@ -325,6 +343,7 @@ impl App {
                     shared.set_interval_ms(crate::state::DEFAULT_INTERVAL_MS);
                     shared.set_fps(60);
                     shared.set_key_style(KeyStyle::Pulse);
+                    shared.set_trigger(TriggerMode::Auto);
                     shared.set_jump_key(0x20);
                     shared.set_hotkey(0x75);
                     shared.set_chat_guard(true);
@@ -437,6 +456,7 @@ fn snapshot(shared: &Shared) -> Snapshot {
         shared.interval_ms(),
         shared.fps(),
         shared.key_style().as_u64(),
+        shared.trigger().as_u64(),
         shared.jump_key(),
         shared.hotkey(),
         shared.chat_guard(),
@@ -450,6 +470,13 @@ fn style_index(style: KeyStyle) -> usize {
         KeyStyle::Tap => 0,
         KeyStyle::Pulse => 1,
         KeyStyle::Latch => 2,
+    }
+}
+
+fn trigger_index(mode: TriggerMode) -> usize {
+    match mode {
+        TriggerMode::Auto => 0,
+        TriggerMode::Bhop => 1,
     }
 }
 
@@ -584,6 +611,12 @@ fn face(shared: &Shared, rail: &[u64; RAIL_SLOTS], roblox: bool, ui: &mut Ui) {
         format!("{} to start", input::key_label_vk(shared.hotkey()))
     } else if shared.paused() {
         "chat guard - enter to resume".to_owned()
+    } else if roblox && shared.trigger() == TriggerMode::Bhop {
+        if shared.physical_held() {
+            "hopping - release to stop".to_owned()
+        } else {
+            format!("hold {} to hop", input::key_label_vk(shared.jump_key()))
+        }
     } else if roblox {
         "roblox focused".to_owned()
     } else {

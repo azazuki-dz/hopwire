@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-pub const APP_VERSION: &str = "2.0.0-beta.3";
+pub const APP_VERSION: &str = "2.0.0-beta.4";
 
 fn main() -> eframe::Result {
     if !single_instance() {
@@ -41,6 +41,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    input::spawn_physical_key_watch(shared.clone());
     engine::spawn(shared.clone());
 
     eframe::run_native(

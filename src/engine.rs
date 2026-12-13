@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LBUTTON, VK_
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::input::{self, CpuMeter, ForegroundCache};
-use crate::state::{KeyStyle, Shared};
+use crate::state::{KeyStyle, Shared, TriggerMode};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -210,7 +210,37 @@ fn run(shared: Arc<Shared>) {
             }
         }
 
-        if shared.enabled() && !shared.paused() && roblox && shared.capture() == 0 {
+        let mode = shared.trigger();
+        let active = shared.enabled()
+            && !shared.paused()
+            && roblox
+            && shared.capture() == 0
+            && (mode == TriggerMode::Auto || shared.physical_held());
+
+        if mode == TriggerMode::Bhop {
+            // Smart Bunnyhop: while the user physically holds the jump key,
+            // alternate keydown/keyup at half the interval so the game sees
+            // fresh press edges. Release immediately when it stops.
+            if active {
+                if now >= next_jump {
+                    let half = (shared.interval_ms() / 2).max(1);
+                    if shared.held() {
+                        release_held(&shared);
+                    } else {
+                        let vk = shared.jump_key();
+                        let (scan, extended) = input::scan_for_vk(vk);
+                        input::send_down(scan, extended);
+                        shared.set_held_key(vk);
+                        shared.note_jump();
+                    }
+                    next_jump = now + Duration::from_millis(half);
+                }
+            } else {
+                release_held(&shared);
+                next_jump = now;
+            }
+            release_at = None;
+        } else if active {
             if now >= next_jump {
                 if !shared.held() {
                     let vk = shared.jump_key();

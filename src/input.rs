@@ -1,6 +1,8 @@
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HINSTANCE, LPARAM, LRESULT, WPARAM};
+use crate::state::Shared;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
@@ -12,11 +14,61 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK, MAPVK_VSC_TO_VK_EX,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, HC_ACTION, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Physical jump-key watch (Smart Bunnyhop)
+// ---------------------------------------------------------------------------
+//
+// The bhop mode injects the same key the user holds, so the async key state
+// cannot tell us whether the key is still physically down. A low-level
+// keyboard hook that ignores injected events (LLKHF_INJECTED) can, which is
+// the same approach the reference macro uses. The hook only observes; it
+// always forwards the event.
+
+static WATCH: OnceLock<Arc<Shared>> = OnceLock::new();
+
+pub fn spawn_physical_key_watch(shared: Arc<Shared>) {
+    let _ = WATCH.set(shared);
+
+    std::thread::Builder::new()
+        .name("hopwire-key-watch".into())
+        .spawn(|| unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null()) as HINSTANCE;
+            let _hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_watch), hinst, 0);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        })
+        .ok();
+}
+
+unsafe extern "system" fn keyboard_watch(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if let Some(shared) = WATCH.get() {
+            let injected = event.flags & LLKHF_INJECTED != 0;
+            if !injected && event.vkCode as u16 == shared.jump_key() {
+                match wparam as u32 {
+                    WM_KEYDOWN | WM_SYSKEYDOWN => shared.set_physical_held(true),
+                    WM_KEYUP | WM_SYSKEYUP => shared.set_physical_held(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 // ---------------------------------------------------------------------------

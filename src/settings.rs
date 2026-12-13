@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::state::{KeyStyle, Shared};
+use crate::state::{KeyStyle, Shared, TriggerMode};
 
 fn settings_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
@@ -27,6 +27,7 @@ pub fn load(shared: &Shared) {
             "interval_ms" => parse(value, |v| shared.set_interval_ms(v)),
             "fps" => parse(value, |v| shared.set_fps(v)),
             "key_style" => parse(value, |v| shared.set_key_style(KeyStyle::from_u64(v))),
+            "trigger" => parse(value, |v| shared.set_trigger(TriggerMode::from_u64(v))),
             "jump_key" => parse(value, |v| shared.set_jump_key(v as u16)),
             "hotkey" => parse(value, |v| shared.set_hotkey(v as u16)),
             "chat_guard" => shared.set_chat_guard(value == "1"),
@@ -50,10 +51,11 @@ pub fn save(shared: &Shared) {
     }
 
     let text = format!(
-        "interval_ms={}\nfps={}\nkey_style={}\njump_key={}\nhotkey={}\nchat_guard={}\nstart_minimized={}\nenabled={}\n",
+        "interval_ms={}\nfps={}\nkey_style={}\ntrigger={}\njump_key={}\nhotkey={}\nchat_guard={}\nstart_minimized={}\nenabled={}\n",
         shared.interval_ms(),
         shared.fps(),
         shared.key_style().as_u64(),
+        shared.trigger().as_u64(),
         shared.jump_key(),
         shared.hotkey(),
         u8::from(shared.chat_guard()),

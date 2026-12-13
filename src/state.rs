@@ -5,6 +5,36 @@ pub const MIN_INTERVAL_MS: u64 = 1;
 pub const MAX_INTERVAL_MS: u64 = 10_000;
 pub const DEFAULT_INTERVAL_MS: u64 = 250;
 
+/// What drives the jump sender.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TriggerMode {
+    /// Send a jump every interval while Roblox is focused.
+    Auto,
+    /// Spam the jump key only while the user physically holds it
+    /// (Smart Bunnyhop).
+    Bhop,
+}
+
+impl TriggerMode {
+    pub fn from_u64(value: u64) -> Self {
+        if value == 1 { Self::Bhop } else { Self::Auto }
+    }
+
+    pub fn as_u64(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Bhop => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Bhop => "BHOP",
+        }
+    }
+}
+
 /// How the jump key is sent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyStyle {
@@ -55,6 +85,8 @@ impl KeyStyle {
 pub struct Shared {
     enabled: AtomicBool,
     paused: AtomicBool,
+    trigger: AtomicU64,
+    physical_held: AtomicBool,
     interval_ms: AtomicU64,
     fps: AtomicU64,
     key_style: AtomicU64,
@@ -80,6 +112,8 @@ impl Shared {
         Self {
             enabled: AtomicBool::new(true),
             paused: AtomicBool::new(false),
+            trigger: AtomicU64::new(TriggerMode::Auto.as_u64()),
+            physical_held: AtomicBool::new(false),
             interval_ms: AtomicU64::new(DEFAULT_INTERVAL_MS),
             fps: AtomicU64::new(60),
             key_style: AtomicU64::new(KeyStyle::Pulse.as_u64()),
@@ -117,6 +151,24 @@ impl Shared {
 
     pub fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::Relaxed);
+    }
+
+    pub fn trigger(&self) -> TriggerMode {
+        TriggerMode::from_u64(self.trigger.load(Ordering::Relaxed))
+    }
+
+    pub fn set_trigger(&self, mode: TriggerMode) {
+        self.trigger.store(mode.as_u64(), Ordering::Relaxed);
+    }
+
+    /// True while the user physically holds the jump key (set by the
+    /// keyboard watch; injected key events are ignored).
+    pub fn physical_held(&self) -> bool {
+        self.physical_held.load(Ordering::Relaxed)
+    }
+
+    pub fn set_physical_held(&self, value: bool) {
+        self.physical_held.store(value, Ordering::Relaxed);
     }
 
     pub fn interval_ms(&self) -> u64 {
@@ -270,6 +322,9 @@ impl Shared {
     /// Real time between jump starts. Very low intervals are widened so the
     /// release of one press always finishes before the next press.
     pub fn effective_period_ms(&self) -> u64 {
+        if self.trigger() == TriggerMode::Bhop {
+            return self.interval_ms();
+        }
         match self.key_style() {
             KeyStyle::Latch => self.interval_ms(),
             _ => self.interval_ms().max(self.hold_ms() + 1),
