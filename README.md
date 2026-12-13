@@ -54,6 +54,22 @@ cargo build --release
 
 ไฟล์ผลลัพธ์: `target\release\hopwire.exe`
 
+### ไอคอนของ exe
+
+ไอคอนถูกฝังตอนลิงก์ผ่าน resource object (`assets\icon.o`) เพราะโปรเจกต์นี้ไม่ใช้ build script:
+
+```powershell
+cargo rustc --release -- -C "link-arg=assets\icon.o"
+```
+
+ถ้าต้องการสร้าง `icon.o` ใหม่จาก `assets\icon.ico` ต้องมี `windres` (binutils):
+
+```powershell
+windres -I assets --preprocessor "pp.exe" -i assets\icon.rc -O coff -o assets\icon.o
+```
+
+(`pp.exe` คือ pass-through preprocessor ตัวจิ๋วใน `.toolchain\pp.rs`)
+
 ### หมายเหตุสำหรับ toolchain `x86_64-pc-windows-gnu`
 
 ถ้าใช้ toolchain GNU จะต้องมี `dlltool` (จาก rust-mingw) และ `as.exe` (จาก MSYS2 binutils) อยู่ใน PATH

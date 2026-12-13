@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-pub const APP_VERSION: &str = "2.0.0-beta.2";
+pub const APP_VERSION: &str = "2.0.0-beta.3";
 
 fn main() -> eframe::Result {
     if !single_instance() {
