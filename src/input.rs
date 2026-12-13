@@ -11,7 +11,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
     MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK, MAPVK_VSC_TO_VK_EX,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -50,7 +52,7 @@ pub fn roblox_foreground(cache: &mut Option<ForegroundCache>) -> bool {
             }
         }
 
-        let verdict = exe_is_roblox(pid);
+        let verdict = is_roblox_window(hwnd, pid);
         *cache = Some(ForegroundCache {
             hwnd: hwnd as isize,
             pid,
@@ -58,6 +60,22 @@ pub fn roblox_foreground(cache: &mut Option<ForegroundCache>) -> bool {
         });
         verdict
     }
+}
+
+/// Roblox through any launcher/bootstrapper still owns a window of the
+/// client class, so match the window class too and not only the exe name.
+fn is_roblox_window(hwnd: windows_sys::Win32::Foundation::HWND, pid: u32) -> bool {
+    class_is_roblox(hwnd) || exe_is_roblox(pid)
+}
+
+fn class_is_roblox(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    let mut buffer = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buffer[..len as usize]);
+    class.eq_ignore_ascii_case("WINDOWSCLIENT")
 }
 
 fn exe_is_roblox(pid: u32) -> bool {

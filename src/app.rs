@@ -86,7 +86,7 @@ impl App {
 
     fn title_band(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 64.0).max(0.0);
+            let width = (ui.available_width() - 92.0).max(0.0);
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::drag());
 
             if response.drag_started() {
@@ -124,6 +124,9 @@ impl App {
                 }
                 if window_button(ui, WindowAction::Minimize).clicked() {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                if power_button(ui, self.shared.enabled()).clicked() {
+                    self.shared.toggle_enabled();
                 }
             });
         });
@@ -756,6 +759,46 @@ fn link(ui: &mut Ui, text: &str, color: Color32) -> Response {
             Stroke::new(1.0, color.gamma_multiply(0.6)),
         );
     }
+    response
+}
+
+fn power_button(ui: &mut Ui, on: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    let response = response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if on { "Macro is ON - click to stop (F6)" } else { "Macro is OFF - click to start (F6)" });
+
+    let hovered = response.hovered();
+    let color = if on { AMBER } else { MUTED };
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), HOVER);
+    }
+
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = 5.0;
+    let stroke = Stroke::new(1.4, color);
+
+    // Standard power glyph: a ring with a gap at the top plus a stem.
+    let gap = 1.2_f32;
+    let start = -std::f32::consts::FRAC_PI_2 + gap / 2.0;
+    let points: Vec<egui::Pos2> = (0..=24)
+        .map(|index| {
+            let t = index as f32 / 24.0;
+            let angle = start + t * (std::f32::consts::TAU - gap);
+            center + vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, stroke));
+    painter.line_segment(
+        [
+            pos2(center.x, center.y - radius - 2.0),
+            pos2(center.x, center.y),
+        ],
+        stroke,
+    );
+
     response
 }
 
