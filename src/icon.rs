@@ -1,8 +1,8 @@
-//! The app mark: a lime rounded square with an up arrow, generated at runtime so
-//! the tray, taskbar and window all share one crisp source without asset files.
+//! The app mark: a sodium-amber rounded square with a graphite up arrow,
+//! generated at runtime so the tray, taskbar and window share one crisp source.
 
-const ACCENT: [u8; 4] = [200, 242, 87, 255];
-const INK: [u8; 4] = [11, 12, 14, 255];
+const AMBER: [u8; 4] = [255, 180, 84, 255];
+const INK: [u8; 4] = [14, 15, 17, 255];
 
 pub fn rgba(size: u32) -> Vec<u8> {
     let s = size as f32;
@@ -12,7 +12,7 @@ pub fn rgba(size: u32) -> Vec<u8> {
 
     for py in 0..size {
         for px in 0..size {
-            let mut accent = 0u32;
+            let mut amber = 0u32;
             let mut ink = 0u32;
 
             for sy in 0..samples {
@@ -24,23 +24,19 @@ pub fn rgba(size: u32) -> Vec<u8> {
                         if is_arrow(x / s, y / s) {
                             ink += 1;
                         } else {
-                            accent += 1;
+                            amber += 1;
                         }
                     }
                 }
             }
 
-            let covered = accent + ink;
+            let covered = amber + ink;
             if covered == 0 {
                 continue;
             }
 
             let total = (samples * samples) as f32;
-            let source = if ink > accent {
-                INK
-            } else {
-                ACCENT
-            };
+            let source = if ink > amber { INK } else { AMBER };
             let alpha = (covered as f32 / total) * 255.0;
 
             let index = ((py * size + px) * 4) as usize;

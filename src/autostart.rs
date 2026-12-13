@@ -40,6 +40,8 @@ pub fn enabled() -> bool {
     result == 0
 }
 
+/// Writes or removes the Run entry. Returns true when the registry state
+/// matches the request afterwards.
 pub fn set_enabled(on: bool) -> bool {
     let Some(handle) = open(KEY_SET_VALUE) else {
         return false;
@@ -64,11 +66,7 @@ pub fn set_enabled(on: bool) -> bool {
         }
     } else {
         let result = unsafe { RegDeleteValueW(handle, name.as_ptr()) };
-        if result == ERROR_FILE_NOT_FOUND {
-            0
-        } else {
-            result
-        }
+        if result == ERROR_FILE_NOT_FOUND { 0 } else { result }
     };
 
     unsafe { RegCloseKey(handle) };

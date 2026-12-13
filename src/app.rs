@@ -2,22 +2,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout,
-    Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, ViewportCommand,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Margin, Rect,
+    Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, ViewportCommand,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
 
-use crate::autostart;
-use crate::settings;
-use crate::state::Shared;
-use crate::theme::{self, ACCENT, AMBER, BG, BORDER, DIM, MUTED, OFF, SURFACE, SURFACE_2, TEXT};
+use crate::input::{self, ForegroundCache};
+use crate::state::{KeyStyle, Shared, MAX_INTERVAL_MS, MIN_INTERVAL_MS};
+use crate::theme::{
+    self, AMBER, BG, BLUE, BORDER, HOVER, INSET, LED_OFF, MUTED, TEXT, TEXT2, WAITING, WARN,
+};
 use crate::tray::{Tray, TrayEvent};
-use crate::win;
+use crate::{APP_VERSION, autostart, settings};
 
-const RED: Color32 = Color32::from_rgb(0xF2, 0x6B, 0x5C);
+const RAIL_SLOTS: usize = 20;
+const RAIL_WINDOW_MS: u64 = 600;
+const FACE_HEIGHT: f32 = 92.0;
+
+type Snapshot = (u64, u64, u64, u16, u16, bool, bool, bool);
 
 pub struct App {
     shared: Arc<Shared>,
@@ -25,73 +30,95 @@ pub struct App {
     hidden: bool,
     quitting: bool,
     window_styled: bool,
+    startup_done: bool,
     interval_text: String,
     fps_text: String,
     autostart: bool,
-    saved: (u64, u64, bool, bool),
-    last_height: f32,
+    saved: Snapshot,
+    rail: [u64; RAIL_SLOTS],
+    seen_jumps: u64,
+    fg_cache: Option<ForegroundCache>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
         theme::install(&cc.egui_ctx);
-        settings::load(&shared);
-        let saved = (
-            shared.interval_ms(),
-            shared.fps(),
-            shared.key_hold(),
-            shared.enabled(),
-        );
+        let saved = snapshot(&shared);
         Self {
             tray: Tray::new(shared.enabled()),
             interval_text: shared.interval_ms().to_string(),
             fps_text: shared.fps().to_string(),
             autostart: autostart::enabled(),
             saved,
-            last_height: 0.0,
+            rail: [0; RAIL_SLOTS],
+            seen_jumps: shared.jump_count(),
+            fg_cache: None,
             shared,
             hidden: false,
             quitting: false,
             window_styled: false,
+            startup_done: false,
         }
     }
 
     fn persist_if_changed(&mut self) {
-        let current = (
-            self.shared.interval_ms(),
-            self.shared.fps(),
-            self.shared.key_hold(),
-            self.shared.enabled(),
-        );
+        let current = snapshot(&self.shared);
         if current != self.saved {
             settings::save(&self.shared);
             self.saved = current;
         }
     }
 
-    fn titlebar(&mut self, ui: &mut Ui) {
+    /// Asks the engine to release any held key, waits briefly for it, then
+    /// closes the window.
+    fn quit(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.shared.set_stopping(true);
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while !self.shared.engine_stopped() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn title_band(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 60.0).max(0.0);
+            let width = (ui.available_width() - 64.0).max(0.0);
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::drag());
 
             if response.drag_started() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
 
+            let mut quit = false;
+            response.context_menu(|ui| {
+                if ui.button("Quit Hopwire").clicked() {
+                    quit = true;
+                    ui.close();
+                }
+            });
+            if quit {
+                self.quit(ui.ctx());
+            }
+
             let painter = ui.painter();
             let logo =
-                Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(18.0));
+                Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), Vec2::splat(16.0));
             draw_logo(painter, logo);
             painter.text(
                 pos2(logo.right() + 8.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 "HOPWIRE",
-                FontId::new(10.5, FontFamily::Monospace),
-                MUTED,
+                FontId::new(10.0, egui::FontFamily::Monospace),
+                TEXT2,
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if window_button(ui, WindowAction::Close).clicked() {
+                    self.shared.set_capture(0);
                     ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
                     self.hidden = true;
                 }
@@ -101,363 +128,339 @@ impl App {
             });
         });
     }
+
+    fn settings_grid(&mut self, ui: &mut Ui) {
+        ui.columns(2, |columns| {
+            self.timing_column(&mut columns[0]);
+            self.behavior_column(&mut columns[1]);
+        });
+    }
+
+    fn timing_column(&mut self, ui: &mut Ui) {
+        let shared = self.shared.clone();
+        section_header(ui, "TIMING");
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Interval");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let response = number_field(ui, &mut self.interval_text, 44.0, "ms");
+                if response.has_focus() {
+                    let cleaned: String = self
+                        .interval_text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .take(5)
+                        .collect();
+                    if cleaned != self.interval_text {
+                        self.interval_text = cleaned;
+                    }
+                } else {
+                    self.interval_text = shared.interval_ms().to_string();
+                }
+                if response.changed() {
+                    if let Ok(parsed) = self.interval_text.parse::<u64>() {
+                        shared.set_interval_ms(parsed);
+                    }
+                }
+                if response.lost_focus() {
+                    shared.set_interval_ms(
+                        self.interval_text
+                            .parse::<u64>()
+                            .unwrap_or(shared.interval_ms()),
+                    );
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Game FPS");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let response = number_field(ui, &mut self.fps_text, 34.0, "fps");
+                if response.has_focus() {
+                    let cleaned: String = self
+                        .fps_text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .take(3)
+                        .collect();
+                    if cleaned != self.fps_text {
+                        self.fps_text = cleaned;
+                    }
+                } else {
+                    self.fps_text = shared.fps().to_string();
+                }
+                if response.changed() {
+                    if let Ok(parsed) = self.fps_text.parse::<u64>() {
+                        shared.set_fps(parsed);
+                    }
+                }
+                if response.lost_focus() {
+                    shared.set_fps(
+                        self.fps_text.parse::<u64>().unwrap_or(shared.fps()),
+                    );
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        let recommended = Shared::recommended_ms(shared.fps());
+        ui.horizontal(|ui| {
+            let label = ui.label(
+                RichText::new(format!("{recommended} ms recommended"))
+                    .font(theme::mono(9.0))
+                    .color(MUTED),
+            );
+            label.on_hover_text("About one jump per 30 rendered frames (30000 / FPS)");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if shared.interval_ms() != recommended
+                    && link(ui, "USE", AMBER).clicked()
+                {
+                    shared.set_interval_ms(recommended);
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Style").on_hover_text(shared.key_style().hint());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let options = [
+                    KeyStyle::Tap.label(),
+                    KeyStyle::Pulse.label(),
+                    KeyStyle::Latch.label(),
+                ];
+                if let Some(index) =
+                    segmented(ui, &options, style_index(shared.key_style()))
+                {
+                    shared.set_key_style(match index {
+                        0 => KeyStyle::Tap,
+                        2 => KeyStyle::Latch,
+                        _ => KeyStyle::Pulse,
+                    });
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Toggle key");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let capturing = shared.capture() == 1;
+                if capture_field(ui, &input::key_label_vk(shared.hotkey()), capturing).clicked() {
+                    shared.set_capture(if capturing { 0 } else { 1 });
+                }
+            });
+        });
+    }
+
+    fn behavior_column(&mut self, ui: &mut Ui) {
+        let shared = self.shared.clone();
+        section_header(ui, "BEHAVIOR");
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Jump key");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let capturing = shared.capture() == 2;
+                if capture_field(ui, &input::key_label_vk(shared.jump_key()), capturing)
+                    .clicked()
+                {
+                    shared.set_capture(if capturing { 0 } else { 2 });
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Chat guard");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle(ui, shared.chat_guard()).clicked() {
+                    shared.set_chat_guard(!shared.chat_guard());
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Start minimized");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle(ui, shared.start_minimized()).clicked() {
+                    shared.set_start_minimized(!shared.start_minimized());
+                }
+            });
+        });
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            row_label(ui, "Start with Windows");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle(ui, self.autostart).clicked() {
+                    let next = !self.autostart;
+                    if autostart::set_enabled(next) {
+                        self.autostart = next;
+                    }
+                }
+            });
+        });
+    }
+
+    fn footer(&mut self, ui: &mut Ui) {
+        let shared = self.shared.clone();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("v{APP_VERSION}"))
+                    .font(theme::mono(8.5))
+                    .color(MUTED),
+            );
+            ui.label(
+                RichText::new("· MIT")
+                    .font(theme::mono(8.5))
+                    .color(MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if link(ui, "RESET", MUTED).clicked() {
+                    shared.set_interval_ms(crate::state::DEFAULT_INTERVAL_MS);
+                    shared.set_fps(60);
+                    shared.set_key_style(KeyStyle::Pulse);
+                    shared.set_jump_key(0x20);
+                    shared.set_hotkey(0x75);
+                    shared.set_chat_guard(true);
+                    shared.set_start_minimized(false);
+                    shared.set_capture(0);
+                }
+                ui.label(
+                    RichText::new("F6 TOGGLE")
+                        .font(theme::mono(8.5))
+                        .color(MUTED),
+                );
+            });
+        });
+    }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let repaint = if self.shared.enabled()
-            && !self.shared.paused()
-            && win::is_roblox_foreground()
-        {
-            Duration::from_millis(16)
+        let roblox = input::roblox_foreground(&mut self.fg_cache);
+        let jumping = self.shared.enabled() && !self.shared.paused() && roblox;
+        let now = self.shared.now_ms();
+        let rail_active = self
+            .rail
+            .iter()
+            .any(|t| *t != 0 && now.saturating_sub(*t) < RAIL_WINDOW_MS + 100);
+        let repaint = if self.hidden {
+            150
+        } else if jumping || rail_active {
+            16
         } else {
-            Duration::from_millis(150)
+            150
         };
-        ctx.request_repaint_after(repaint);
+        ctx.request_repaint_after(Duration::from_millis(repaint));
 
         if !self.window_styled {
             self.window_styled = true;
             round_window_corners();
         }
 
-        if let Some(tray) = &mut self.tray {
-            for event in tray.poll() {
-                match event {
-                    TrayEvent::Open => {
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(ViewportCommand::Focus);
-                        self.hidden = false;
-                    }
-                    TrayEvent::Toggle(enabled) => self.shared.set_enabled(enabled),
-                    TrayEvent::Quit => {
-                        self.quitting = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                }
+        if !self.startup_done {
+            self.startup_done = true;
+            if self.shared.start_minimized() {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.hidden = true;
             }
+        }
+
+        let mut tray_events = Vec::new();
+        if let Some(tray) = &mut self.tray {
+            tray_events = tray.poll();
             tray.sync_toggle(self.shared.enabled());
-            tray.sync_tooltip(tooltip(&self.shared));
+            tray.sync_tooltip(&tooltip(&self.shared, roblox));
+        }
+        for event in tray_events {
+            match event {
+                TrayEvent::Open => {
+                    // Visible(true) alone does not restore a minimized window.
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.hidden = false;
+                }
+                TrayEvent::Toggle(enabled) => self.shared.set_enabled(enabled),
+                TrayEvent::Quit => self.quit(ctx),
+            }
         }
 
         if !self.hidden && !self.quitting && ctx.input(|input| input.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.shared.set_capture(0);
             self.hidden = true;
+        }
+
+        let count = self.shared.jump_count();
+        if count != self.seen_jumps {
+            self.rail[(count % RAIL_SLOTS as u64) as usize] = self.shared.now_ms();
+            self.seen_jumps = count;
         }
 
         self.persist_if_changed();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let output = egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::NONE
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(22, 14))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-
-                        self.titlebar(ui);
-                        ui.add_space(24.0);
-                        status(&self.shared, ui);
-                        ui.add_space(20.0);
-                        divider(ui);
-                        ui.add_space(14.0);
-                        toggle_row(&self.shared, ui);
-                        ui.add_space(18.0);
-                        self.speed_section(ui);
-                        ui.add_space(16.0);
-                        self.fps_section(ui);
-                        ui.add_space(18.0);
-                        chat_guard(ui);
-                        ui.add_space(12.0);
-                        self.autostart_row(ui);
-                        ui.add_space(12.0);
-                        footer(&self.shared, ui);
-                    });
-            });
-
-        // The window height follows the content, so the layout is never
-        // clipped no matter the DPI scaling or font metrics.
-        let desired = output.content_size.y.ceil() + 1.0;
-        if (desired - self.last_height).abs() > 2.0 {
-            let monitor = ui.ctx().input(|i| i.viewport().monitor_size);
-            let max_height = monitor.map(|size| size.y - 60.0).unwrap_or(2000.0);
-            let height = desired.min(max_height).max(300.0);
-            if (height - self.last_height).abs() > 2.0 {
-                self.last_height = height;
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::InnerSize(vec2(380.0, height)));
-            }
-        }
-    }
-}
-
-impl App {
-    fn speed_section(&mut self, ui: &mut Ui) {
-        let shared = &self.shared;
-        let mut value = shared.interval_ms();
-
-        section_label(ui, "INTERVAL", Some("How often a jump is sent while Roblox is focused"));
-
-        ui.horizontal(|ui| {
-            let response = number_field(ui, &mut self.interval_text, 62.0, "ms");
-            if response.has_focus() {
-                let cleaned: String = self
-                    .interval_text
-                    .chars()
-                    .filter(|c| c.is_ascii_digit())
-                    .take(4)
-                    .collect();
-                if cleaned != self.interval_text {
-                    self.interval_text = cleaned;
-                }
-            } else {
-                self.interval_text = shared.interval_ms().to_string();
-            }
-
-            if response.changed() {
-                if let Ok(parsed) = self.interval_text.parse::<u64>() {
-                    shared.set_interval_ms(parsed);
-                }
-            }
-            if response.lost_focus() {
-                shared.set_interval_ms(
-                    self.interval_text.parse::<u64>().unwrap_or(shared.interval_ms()),
-                );
-            }
-
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(format!(
-                    "≈ {:.1} jumps/s",
-                    1000.0 / shared.jump_period_ms().max(1) as f32
-                ))
-                .font(theme::mono(9.5))
-                .color(MUTED),
-            )
-            .on_hover_text("Based on the interval and the key hold time at this FPS");
-
-            let level = speed_level(shared.interval_ms(), shared.fps());
-            if level > 0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let color = if level == 2 { RED } else { AMBER };
-                    let t = ui
-                        .ctx()
-                        .animate_bool_with_time(ui.scope_id().with("speed-warning"), true, 0.18);
-                    ui.label(
-                        RichText::new(if level == 2 { "TOO FAST" } else { "FAST" })
-                            .font(theme::mono(9.0))
-                            .color(color.gamma_multiply(t)),
-                    );
-                });
-            }
-        });
-
-        ui.add_space(6.0);
-        interval_slider(ui, &mut value);
-        shared.set_interval_ms(value);
-
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("50 ms").font(theme::mono(9.0)).color(DIM));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("2 s").font(theme::mono(9.0)).color(DIM));
-            });
-        });
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("KEY STYLE")
-                    .font(theme::mono(9.5))
-                    .color(DIM),
-            )
-            .on_hover_text(
-                "Tap: shortest press. Hold: keeps the key down longer, better for low FPS.",
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if chip(ui, "HOLD", shared.key_hold()).clicked() {
-                    shared.set_key_hold(true);
-                }
-                if chip(ui, "TAP", !shared.key_hold()).clicked() {
-                    shared.set_key_hold(false);
-                }
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("{} ms key", shared.hold_ms()))
-                        .font(theme::mono(9.0))
-                        .color(DIM),
-                );
-            });
-        });
-    }
-
-    fn fps_section(&mut self, ui: &mut Ui) {
-        let shared = &self.shared;
-
-        section_label(
-            ui,
-            "GAME FPS",
-            Some("Frames per second the game runs at - used for the safe-speed hint"),
-        );
-
-        ui.horizontal(|ui| {
-            let response = number_field(ui, &mut self.fps_text, 46.0, "fps");
-            if response.has_focus() {
-                let cleaned: String = self
-                    .fps_text
-                    .chars()
-                    .filter(|c| c.is_ascii_digit())
-                    .take(3)
-                    .collect();
-                if cleaned != self.fps_text {
-                    self.fps_text = cleaned;
-                }
-            }
-            if response.changed() {
-                if let Ok(parsed) = self.fps_text.parse::<u64>() {
-                    shared.set_fps(parsed);
-                }
-            }
-            if response.lost_focus() {
-                shared.set_fps(self.fps_text.parse::<u64>().unwrap_or(shared.fps()));
-            }
-            if !response.has_focus() {
-                self.fps_text = shared.fps().to_string();
-            }
-
-            ui.add_space(6.0);
-            for fps in [30, 60, 120, 144, 240] {
-                if chip(ui, &fps.to_string(), shared.fps() == fps).clicked() {
-                    shared.set_fps(fps);
-                    self.fps_text = fps.to_string();
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-        let recommended = recommended_ms(shared.fps());
-        let interval = shared.interval_ms();
+        let roblox = input::roblox_foreground(&mut self.fg_cache);
+        let shared = self.shared.clone();
 
         egui::Frame::NONE
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(8)
-            .inner_margin(Margin::symmetric(10, 8))
+            .fill(BG)
+            .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} fps · recommended", shared.fps()))
-                            .font(theme::sans(11.0))
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!("{recommended} ms"))
-                            .font(theme::mono_semi(11.0))
-                            .color(TEXT),
-                    );
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if interval != recommended
-                            && action_chip(ui, "USE").clicked()
-                        {
-                            shared.set_interval_ms(recommended);
-                        }
-                    });
-                });
-
-                let level = speed_level(interval, shared.fps());
-                let message = match level {
-                    2 => Some((
-                        RED,
-                        if interval < 100 {
-                            "Very fast - presses may overlap; only use if the game keeps up"
-                                .to_owned()
-                        } else {
-                            "Too fast for this FPS - jumps may be dropped or feel jittery"
-                                .to_owned()
-                        },
-                    )),
-                    1 => Some((
-                        AMBER,
-                        "Close to the limit - slightly slower is usually smoother".to_owned(),
-                    )),
-                    _ => None,
-                };
-
-                if let Some((color, text)) = message {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(5.0, 12.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            pos2(rect.left() + 2.0, rect.center().y),
-                            1.8,
-                            color,
-                        );
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(text).font(theme::sans(10.5)).color(color));
-                    });
-                }
+                self.title_band(ui);
+                ui.add_space(10.0);
+                face(&shared, &self.rail, roblox, ui);
+                ui.add_space(8.0);
+                rule(ui);
+                ui.add_space(10.0);
+                self.settings_grid(ui);
+                ui.add_space(8.0);
+                self.footer(ui);
             });
     }
+}
 
-    fn autostart_row(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let clicked = checkbox(ui, self.autostart).clicked();
-            ui.add_space(2.0);
-            let label = ui.add(
-                egui::Label::new(
-                    RichText::new("Start with Windows")
-                        .font(theme::sans(11.5))
-                        .color(MUTED),
-                )
-                .sense(Sense::click()),
-            );
+fn snapshot(shared: &Shared) -> Snapshot {
+    (
+        shared.interval_ms(),
+        shared.fps(),
+        shared.key_style().as_u64(),
+        shared.jump_key(),
+        shared.hotkey(),
+        shared.chat_guard(),
+        shared.start_minimized(),
+        shared.enabled(),
+    )
+}
 
-            if clicked || label.clicked() {
-                let next = !self.autostart;
-                // Only flip the shown state when the registry write worked.
-                if autostart::set_enabled(next) {
-                    self.autostart = next;
-                }
-            }
-        });
+fn style_index(style: KeyStyle) -> usize {
+    match style {
+        KeyStyle::Tap => 0,
+        KeyStyle::Pulse => 1,
+        KeyStyle::Latch => 2,
     }
 }
 
-fn recommended_ms(fps: u64) -> u64 {
-    let fps = fps.max(10) as f32;
-    let raw = 6000.0 / fps + 250.0;
-    let rounded = (raw / 50.0).round() * 50.0;
-    (rounded as u64).clamp(300, 1500)
-}
-
-fn speed_level(interval: u64, fps: u64) -> u8 {
-    let recommended = recommended_ms(fps);
-    if interval < recommended * 7 / 10 {
-        2
-    } else if interval < recommended {
-        1
-    } else {
-        0
-    }
-}
-
-fn tooltip(shared: &Shared) -> &'static str {
-    if !shared.enabled() {
-        "Hopwire · Off"
+fn tooltip(shared: &Shared, roblox: bool) -> String {
+    let state = if !shared.enabled() {
+        "Off"
     } else if shared.paused() {
-        "Hopwire · Paused (chat)"
-    } else if win::is_roblox_foreground() {
-        "Hopwire · Jumping"
+        "Paused (chat)"
+    } else if roblox {
+        "Jumping"
     } else {
-        "Hopwire · Waiting for Roblox"
-    }
+        "Waiting for Roblox"
+    };
+    format!("Hopwire · {state}")
 }
 
 fn round_window_corners() {
@@ -479,188 +482,177 @@ fn round_window_corners() {
     }
 }
 
-fn status(shared: &Shared, ui: &mut Ui) {
-    let enabled = shared.enabled();
-    let paused = shared.paused();
-    let roblox = win::is_roblox_foreground();
-
-    let (title, subtitle, color) = if !enabled {
-        (
-            "Off",
-            "Flip the switch or press F6 to start".to_owned(),
-            OFF,
-        )
-    } else if paused {
-        (
-            "Paused",
-            "Chat guard - send the message or click to resume".to_owned(),
-            AMBER,
-        )
-    } else if roblox {
-        (
-            "Jumping",
-            format!(
-                "Roblox is focused - one jump every {} ms",
-                shared.interval_ms()
-            ),
-            ACCENT,
-        )
+fn rate_text(shared: &Shared) -> String {
+    let rate = 1000.0 / shared.effective_period_ms().max(1) as f32;
+    if rate >= 100.0 {
+        format!("{rate:.0}")
     } else {
-        (
-            "Waiting",
-            "Jumps start when Roblox is the front window".to_owned(),
-            MUTED,
-        )
+        format!("{rate:.1}")
+    }
+}
+
+fn speed_warning(shared: &Shared) -> Option<(Color32, String)> {
+    let recommended = Shared::recommended_ms(shared.fps());
+    let interval = shared.interval_ms();
+
+    if shared.cpu_permille() > 50 {
+        return Some((
+            WARN,
+            format!("CPU {:.1}% - lower the rate", shared.cpu_permille() as f32 / 10.0),
+        ));
+    }
+    if interval < 10 {
+        return Some((WARN, "EXTREME RATE - far below a game frame".to_owned()));
+    }
+    if interval * 2 < recommended {
+        return Some((WARN, format!("TOO FAST FOR {} FPS", shared.fps())));
+    }
+    if interval < recommended {
+        return Some((AMBER, format!("FAST FOR {} FPS", shared.fps())));
+    }
+    None
+}
+
+fn face(shared: &Shared, rail: &[u64; RAIL_SLOTS], roblox: bool, ui: &mut Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, FACE_HEIGHT), Sense::hover());
+    let painter = ui.painter();
+
+    let (word, color) = if !shared.enabled() {
+        ("OFF", LED_OFF)
+    } else if shared.paused() {
+        ("PAUSED", BLUE)
+    } else if roblox {
+        ("JUMPING", AMBER)
+    } else {
+        ("WAITING", WAITING)
     };
 
-    ui.label(RichText::new("STATUS").font(theme::mono(9.5)).color(DIM));
-    ui.add_space(7.0);
-
-    ui.horizontal(|ui| {
-        status_dot(ui, shared, color, enabled && roblox && !paused);
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).font(theme::semi(27.0)).color(color));
-    });
-
-    ui.add_space(2.0);
-    ui.label(RichText::new(subtitle).font(theme::sans(11.5)).color(MUTED));
-}
-
-fn status_dot(ui: &mut Ui, shared: &Shared, color: Color32, jumping: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 32.0), Sense::hover());
-    let center = pos2(rect.left() + 6.0, rect.center().y);
-
-    if jumping {
-        let interval = shared.interval_ms().max(1);
-        let since = shared.now_ms().saturating_sub(shared.last_jump_ms());
-        let phase = (since as f32 / interval as f32).min(1.0);
-        let alpha = ((1.0 - phase) * 150.0) as u8;
-        ui.painter().circle_filled(
-            center,
-            3.5 + phase * 6.5,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
-        );
-    }
-
-    ui.painter().circle_filled(center, 3.5, color);
-}
-
-fn divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, BORDER));
-}
-
-fn section_label(ui: &mut Ui, text: &str, hint: Option<&str>) {
-    let label = ui.label(RichText::new(text).font(theme::mono(9.5)).color(DIM));
-    if let Some(hint) = hint {
-        label.on_hover_text(hint);
-    }
-    ui.add_space(7.0);
-}
-
-fn toggle_row(shared: &Shared, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Auto Jump").font(theme::semi(15.0)).color(TEXT));
-            ui.add_space(3.0);
-            ui.label(
-                RichText::new("F6 toggles anywhere")
-                    .font(theme::mono(9.0))
-                    .color(DIM),
-            );
-        });
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if toggle_switch(ui, shared.enabled()).clicked() {
-                shared.set_enabled(!shared.enabled());
-            }
-        });
-    });
-}
-
-fn toggle_switch(ui: &mut Ui, on: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 26.0), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let t = ui.ctx().animate_bool_with_time(response.id, on, 0.16);
-
-    let track = lerp_color(Color32::from_rgb(0x26, 0x2A, 0x30), ACCENT, t);
-    let knob = lerp_color(Color32::from_rgb(0xC4, 0xCA, 0xD2), BG, t);
-    let knob_x = egui::lerp((rect.left() + 13.0)..=(rect.right() - 13.0), t);
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(13), track);
-    painter.circle_filled(pos2(knob_x, rect.center().y), 8.5, knob);
-
-    response
-}
-
-fn interval_slider(ui: &mut Ui, value: &mut u64) {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click_and_drag());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-
-    const MIN: f32 = crate::state::MIN_INTERVAL_MS as f32;
-    const MAX: f32 = crate::state::MAX_INTERVAL_MS as f32;
-    let pad = 7.0;
-    let track_width = rect.width() - pad * 2.0;
-
-    if let Some(pointer) = response.interact_pointer_pos() {
-        if response.clicked() || response.dragged() {
-            let t = ((pointer.x - rect.left() - pad) / track_width).clamp(0.0, 1.0);
-            let raw = MIN + t * (MAX - MIN);
-            *value = ((raw / 10.0).round() * 10.0) as u64;
-        }
-    }
-
-    let t = ((*value as f32 - MIN) / (MAX - MIN)).clamp(0.0, 1.0);
-    let x = rect.left() + pad + t * track_width;
-    let center = pos2(x, rect.center().y);
-    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
-
-    let painter = ui.painter();
-    painter.rect_filled(track, CornerRadius::same(2), SURFACE_2);
-    painter.rect_filled(
-        Rect::from_min_max(track.min, pos2(x, track.max.y)),
-        CornerRadius::same(2),
-        ACCENT,
+    let led = pos2(rect.left() + 3.0, rect.top() + 6.0);
+    painter.circle_filled(led, 3.0, color);
+    painter.text(
+        pos2(rect.left() + 14.0, rect.top()),
+        Align2::LEFT_TOP,
+        word,
+        theme::mono(9.5),
+        color,
     );
 
-    for tick in [250.0, 500.0, 1000.0, 1500.0] {
-        let tx = rect.left() + pad + ((tick - MIN) / (MAX - MIN)) * track_width;
-        painter.circle_filled(
-            pos2(tx, track.center().y),
-            1.2,
-            Color32::from_rgb(0x3B, 0x40, 0x47),
+    let rate = rate_text(shared);
+    let big = painter.layout_no_wrap(rate, theme::mono_semi(34.0), TEXT);
+    let unit = painter.layout_no_wrap("jumps/s".to_owned(), theme::mono(10.5), MUTED);
+    let big_pos = pos2(rect.left(), rect.top() + 18.0);
+    let unit_pos = pos2(
+        big_pos.x + big.size().x + 8.0,
+        big_pos.y + big.size().y - unit.size().y - 3.0,
+    );
+    painter.galley(big_pos, big, TEXT);
+    painter.galley(unit_pos, unit, MUTED);
+
+    // The rail is a decaying shift-register of recent jumps: motion here
+    // always means jumps are really being sent.
+    let rail_top = rect.top() + FACE_HEIGHT - 20.0;
+    let gap = 4.0;
+    let slot_w = ((rect.width() - gap * (RAIL_SLOTS as f32 - 1.0)) / RAIL_SLOTS as f32).max(1.0);
+    let now = shared.now_ms();
+    let base = if shared.paused() { BLUE } else { AMBER };
+    for (index, slot) in rail.iter().enumerate() {
+        let x = rect.left() + index as f32 * (slot_w + gap);
+        let slot_rect = Rect::from_min_size(pos2(x, rail_top), vec2(slot_w, 3.0));
+        let age = if *slot == 0 {
+            u64::MAX
+        } else {
+            now.saturating_sub(*slot)
+        };
+        let alpha = if age < RAIL_WINDOW_MS {
+            1.0 - age as f32 / RAIL_WINDOW_MS as f32
+        } else {
+            0.0
+        };
+        painter.rect_filled(
+            slot_rect,
+            CornerRadius::same(1),
+            base.gamma_multiply(0.14 + 0.86 * alpha),
         );
     }
 
-    let radius = if response.hovered() || response.dragged() {
-        7.5
+    let right = rect.right();
+    let detail = if !shared.enabled() {
+        format!("{} to start", input::key_label_vk(shared.hotkey()))
+    } else if shared.paused() {
+        "chat guard - enter to resume".to_owned()
+    } else if roblox {
+        "roblox focused".to_owned()
     } else {
-        6.5
+        "roblox not focused".to_owned()
     };
-    painter.circle_filled(center, radius, ACCENT);
-    painter.circle_filled(center, radius - 3.0, BG);
+    painter.text(
+        pos2(right, rect.top()),
+        Align2::RIGHT_TOP,
+        detail,
+        theme::mono(10.0),
+        TEXT2,
+    );
+
+    let telemetry = format!(
+        "CPU {:.1}% · RAM {} MB · {}/s",
+        shared.cpu_permille() as f32 / 10.0,
+        shared.ram_mb(),
+        shared.input_per_sec()
+    );
+    painter.text(
+        pos2(right, rect.top() + 20.0),
+        Align2::RIGHT_TOP,
+        telemetry,
+        theme::mono(9.5),
+        MUTED,
+    );
+
+    if let Some((warn_color, text)) = speed_warning(shared) {
+        painter.text(
+            pos2(right, rect.top() + 36.0),
+            Align2::RIGHT_TOP,
+            text,
+            theme::mono(9.5),
+            warn_color,
+        );
+    }
+}
+
+fn rule(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    let ppp = ui.ctx().pixels_per_point();
+    let y = (rect.center().y * ppp).round() / ppp;
+    ui.painter()
+        .hline(rect.x_range(), y, Stroke::new(1.0, BORDER));
+}
+
+fn section_header(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(theme::sans(10.0)).color(MUTED));
+    ui.add_space(8.0);
+}
+
+fn row_label(ui: &mut Ui, text: &str) -> Response {
+    ui.label(RichText::new(text).font(theme::sans(11.5)).color(TEXT2))
 }
 
 fn number_field(ui: &mut Ui, text: &mut String, width: f32, suffix: &str) -> Response {
     egui::Frame::NONE
-        .fill(SURFACE)
+        .fill(INSET)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(8)
-        .inner_margin(Margin::symmetric(8, 5))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(6, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let response = ui.add(
                     TextEdit::singleline(text)
                         .frame(egui::Frame::NONE)
-                        .font(theme::mono_semi(13.0))
+                        .font(theme::mono_semi(11.5))
                         .text_color(TEXT)
                         .desired_width(width)
                         .margin(Margin::ZERO),
                 );
-                ui.label(RichText::new(suffix).font(theme::mono(9.0)).color(DIM));
+                ui.label(RichText::new(suffix).font(theme::mono(8.5)).color(MUTED));
                 response
             })
             .inner
@@ -668,173 +660,103 @@ fn number_field(ui: &mut Ui, text: &mut String, width: f32, suffix: &str) -> Res
         .inner
 }
 
-fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
+fn capture_field(ui: &mut Ui, label: &str, capturing: bool) -> Response {
+    let text = if capturing {
+        "PRESS A KEY · ESC".to_owned()
+    } else {
+        label.to_owned()
+    };
+    let color = if capturing { AMBER } else { TEXT };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, theme::mono_semi(9.5), color);
+    let size = galley.size() + vec2(16.0, 8.0);
+    let (rect, response) = ui.allocate_exact_size(size.max(vec2(64.0, 22.0)), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let t = ui.ctx().animate_bool_with_time(response.id, selected, 0.14);
 
-    let bg = lerp_color(SURFACE_2, ACCENT, t);
-    let fg = lerp_color(MUTED, BG, t);
+    let stroke = if capturing {
+        Stroke::new(1.0, AMBER)
+    } else if response.hovered() {
+        Stroke::new(1.0, TEXT2)
+    } else {
+        Stroke::new(1.0, BORDER)
+    };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
-    if t < 0.5 {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, BORDER),
-            StrokeKind::Inside,
-        );
-    }
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        theme::mono_semi(10.0),
-        fg,
-    );
+    painter.rect_filled(rect, CornerRadius::same(4), INSET);
+    painter.rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
 
     response
 }
 
-fn action_chip(ui: &mut Ui, label: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(32.0, 20.0), Sense::click());
+fn toggle(ui: &mut Ui, on: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let hovered = response.hovered();
+    let t = ui.ctx().animate_bool_with_time(response.id, on, 0.14);
+
+    let track = lerp_color(BORDER, AMBER, t);
+    let knob = lerp_color(TEXT2, BG, t);
+    let knob_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(5), SURFACE_2);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, if hovered { ACCENT } else { BORDER }),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        theme::mono_semi(9.0),
-        if hovered { ACCENT } else { MUTED },
-    );
+    painter.rect_filled(rect, CornerRadius::same(9), track);
+    painter.circle_filled(pos2(knob_x, rect.center().y), 6.0, knob);
 
     response
 }
 
-fn checkbox(ui: &mut Ui, checked: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let t = ui.ctx().animate_bool_with_time(response.id, checked, 0.14);
-
-    let fill = lerp_color(SURFACE_2, ACCENT, t);
-    let border = lerp_color(BORDER, ACCENT, t);
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
-
-    if t > 0.2 {
-        let center = rect.center();
-        let stroke = Stroke::new(1.4, BG.gamma_multiply(t));
-        painter.line_segment(
-            [
-                center + vec2(-3.0, 0.2),
-                center + vec2(-0.8, 2.5),
-            ],
-            stroke,
-        );
-        painter.line_segment(
-            [
-                center + vec2(-0.8, 2.5),
-                center + vec2(3.2, -2.4),
-            ],
-            stroke,
-        );
-    }
-
-    response
-}
-
-fn chat_guard(ui: &mut Ui) {
+fn segmented(ui: &mut Ui, options: &[&str], selected: usize) -> Option<usize> {
+    let mut clicked = None;
     egui::Frame::NONE
-        .fill(SURFACE)
+        .fill(INSET)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(4)
+        .inner_margin(Margin::same(2))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-
             ui.horizontal(|ui| {
-                keycap(ui, "/");
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("holds jumps while you type in chat")
-                        .font(theme::sans(11.0))
-                        .color(MUTED),
-                );
-            });
-
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                keycap(ui, "Enter");
-                keycap(ui, "Click");
-                ui.label(RichText::new("resumes").font(theme::sans(11.0)).color(MUTED));
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (index, option) in options.iter().enumerate() {
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(44.0, 18.0), Sense::click());
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                    let t = ui
+                        .ctx()
+                        .animate_bool_with_time(response.id, index == selected, 0.12);
+                    let bg = lerp_color(Color32::TRANSPARENT, AMBER, t);
+                    let fg = lerp_color(MUTED, BG, t);
+                    ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        option,
+                        theme::mono_semi(8.5),
+                        fg,
+                    );
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                }
             });
         });
+    clicked
 }
 
-fn keycap(ui: &mut Ui, label: &str) {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), FontId::new(9.5, FontFamily::Monospace), TEXT);
-    let size = galley.size() + vec2(10.0, 4.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(4), SURFACE_2);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, BORDER),
-        StrokeKind::Inside,
+fn link(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let response = ui.add(
+        egui::Label::new(RichText::new(text).font(theme::mono_semi(9.0)).color(color))
+            .sense(Sense::click()),
     );
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, TEXT);
-}
-
-fn footer(shared: &Shared, ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(5.0, 10.0), Sense::hover());
-        ui.painter().circle_filled(
-            pos2(rect.left() + 2.0, rect.center().y),
-            1.8,
-            Color32::from_rgb(0x39, 0x3E, 0x45),
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if response.hovered() {
+        let rect = response.rect;
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom(),
+            Stroke::new(1.0, color.gamma_multiply(0.6)),
         );
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("ROBLOX FOREGROUND ONLY")
-                .font(theme::mono(8.5))
-                .color(DIM),
-        );
-        ui.label(
-            RichText::new(format!("· {} jumps", shared.jump_count()))
-                .font(theme::mono(8.5))
-                .color(DIM),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                    .font(theme::mono(8.5))
-                    .color(DIM),
-            );
-        });
-    });
+    }
+    response
 }
 
 enum WindowAction {
@@ -843,14 +765,14 @@ enum WindowAction {
 }
 
 fn window_button(ui: &mut Ui, action: WindowAction) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let hovered = response.hovered();
-    let color = if hovered { TEXT } else { MUTED };
+    let color = if hovered { TEXT } else { TEXT2 };
 
     if hovered {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), SURFACE_2);
+            .rect_filled(rect, CornerRadius::same(4), HOVER);
     }
 
     let center = rect.center();
@@ -861,17 +783,17 @@ fn window_button(ui: &mut Ui, action: WindowAction) -> Response {
                     pos2(center.x - 4.0, center.y + 0.5),
                     pos2(center.x + 4.0, center.y + 0.5),
                 ],
-                Stroke::new(1.3, color),
+                Stroke::new(1.2, color),
             );
         }
         WindowAction::Close => {
             ui.painter().line_segment(
                 [center + vec2(-3.5, -3.5), center + vec2(3.5, 3.5)],
-                Stroke::new(1.3, color),
+                Stroke::new(1.2, color),
             );
             ui.painter().line_segment(
                 [center + vec2(3.5, -3.5), center + vec2(-3.5, 3.5)],
-                Stroke::new(1.3, color),
+                Stroke::new(1.2, color),
             );
         }
     }
@@ -880,31 +802,22 @@ fn window_button(ui: &mut Ui, action: WindowAction) -> Response {
 }
 
 fn draw_logo(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(5), ACCENT);
+    painter.rect_filled(rect, CornerRadius::same(4), AMBER);
 
     let center = rect.center();
     let s = rect.width() * 0.27;
-    let stroke = Stroke::new(1.8, BG);
+    let stroke = Stroke::new(1.7, BG);
 
     painter.line_segment(
-        [
-            center + vec2(-s, s * 0.15),
-            center + vec2(0.0, -s * 0.65),
-        ],
+        [center + vec2(-s, s * 0.15), center + vec2(0.0, -s * 0.65)],
         stroke,
     );
     painter.line_segment(
-        [
-            center + vec2(s, s * 0.15),
-            center + vec2(0.0, -s * 0.65),
-        ],
+        [center + vec2(s, s * 0.15), center + vec2(0.0, -s * 0.65)],
         stroke,
     );
     painter.line_segment(
-        [
-            center + vec2(0.0, -s * 0.2),
-            center + vec2(0.0, s * 0.8),
-        ],
+        [center + vec2(0.0, -s * 0.2), center + vec2(0.0, s * 0.8)],
         stroke,
     );
 }
@@ -918,4 +831,9 @@ fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
         channel(from.b(), to.b()),
         channel(from.a(), to.a()),
     )
+}
+
+#[allow(dead_code)]
+fn interval_bounds() -> (u64, u64) {
+    (MIN_INTERVAL_MS, MAX_INTERVAL_MS)
 }
